@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <optional>
 #include <unordered_map>
@@ -12,6 +13,9 @@
 
 namespace engine {
 
+// Price-time-priority limit order book.
+// Prices are offset from base_price into a flat array for O(1) access.
+// Valid price range: [base_price, base_price + MaxLevels).
 template <std::size_t MaxLevels = 10'000>
 class OrderBook {
 public:
@@ -29,6 +33,30 @@ public:
         return process_sell(order);
     }
 
+    bool cancel_order(OrderId id) {
+        auto it = order_location_.find(id);
+        if (it == order_location_.end()) return false;
+
+        auto& [side, price] = it->second;
+        auto& level = (side == Side::Buy) ? bids_[to_index(price)] : asks_[to_index(price)];
+
+        for (auto& o : level) {
+            if (o.id == id) {
+                o.qty = 0;
+                break;
+            }
+        }
+
+        order_location_.erase(it);
+
+        if (side == Side::Buy)
+            refresh_best_bid();
+        else
+            refresh_best_ask();
+
+        return true;
+    }
+
     std::optional<Price> best_bid() const { return best_bid_; }
     std::optional<Price> best_ask() const { return best_ask_; }
 
@@ -36,29 +64,35 @@ private:
     using Level = std::vector<Order>;
 
     std::size_t to_index(Price price) const {
-        return static_cast<std::size_t>(price - base_price_);
+        auto idx = static_cast<std::size_t>(price - base_price_);
+        assert(idx < MaxLevels);
+        return idx;
     }
 
     std::vector<Trade> process_buy(Order order) {
         std::vector<Trade> trades;
+
         while (order.qty > 0 && best_ask_ && order.price >= *best_ask_) {
             auto& level = asks_[to_index(*best_ask_)];
             match_against_level(order, level, Side::Buy, trades);
             compact_level(level);
             if (level.empty()) advance_best_ask();
         }
+
         if (order.qty > 0) rest_order(order, Side::Buy);
         return trades;
     }
 
     std::vector<Trade> process_sell(Order order) {
         std::vector<Trade> trades;
+
         while (order.qty > 0 && best_bid_ && order.price <= *best_bid_) {
             auto& level = bids_[to_index(*best_bid_)];
             match_against_level(order, level, Side::Sell, trades);
             compact_level(level);
             if (level.empty()) advance_best_bid();
         }
+
         if (order.qty > 0) rest_order(order, Side::Sell);
         return trades;
     }
@@ -68,15 +102,19 @@ private:
         for (auto& resting : level) {
             if (resting.qty == 0) continue;
             if (aggressor.qty == 0) break;
+
             Quantity fill = std::min(aggressor.qty, resting.qty);
+
             trades.push_back({
                 .buy_order_id = (aggressor_side == Side::Buy) ? aggressor.id : resting.id,
                 .sell_order_id = (aggressor_side == Side::Sell) ? aggressor.id : resting.id,
                 .price = resting.price,
                 .quantity = fill,
             });
+
             aggressor.qty -= fill;
             resting.qty -= fill;
+
             if (resting.qty == 0) order_location_.erase(resting.id);
         }
     }
@@ -121,6 +159,30 @@ private:
         best_bid_.reset();
     }
 
+    void refresh_best_bid() {
+        best_bid_.reset();
+        for (std::size_t i = MaxLevels; i-- > 0;) {
+            if (!bids_[i].empty() && has_live_orders(bids_[i])) {
+                best_bid_ = base_price_ + static_cast<Price>(i);
+                return;
+            }
+        }
+    }
+
+    void refresh_best_ask() {
+        best_ask_.reset();
+        for (std::size_t i = 0; i < MaxLevels; ++i) {
+            if (!asks_[i].empty() && has_live_orders(asks_[i])) {
+                best_ask_ = base_price_ + static_cast<Price>(i);
+                return;
+            }
+        }
+    }
+
+    static bool has_live_orders(const Level& level) {
+        return std::any_of(level.begin(), level.end(), [](const Order& o) { return o.qty > 0; });
+    }
+
     Price base_price_ = 0;
     alignas(kCacheLineSize) std::array<Level, MaxLevels> bids_{};
     alignas(kCacheLineSize) std::array<Level, MaxLevels> asks_{};
@@ -129,4 +191,4 @@ private:
     std::unordered_map<OrderId, std::pair<Side, Price>> order_location_;
 };
 
-}
+}  // namespace engine
